@@ -21,11 +21,6 @@
   ansible.builtin.include_vars:
     file: "{{ ansible_os_family | lower }}.yml"
 
-- name: Check if GitLab configuration file exists
-  ansible.builtin.stat:
-    path: "/etc/gitlab/gitlab.rb"
-  register: __hsegl_config_file
-
 - name: Check if GitLab is installed
   ansible.builtin.stat:
     path: "/usr/bin/gitlab-ctl"
@@ -35,12 +30,6 @@
   ansible.builtin.include_tasks:
     file: "install.yml"
   when: not __hsegl_file.stat.exists
-
-- name: Reconfigure GitLab (first run)
-  ansible.builtin.command:
-    cmd: gitlab-ctl reconfigure
-    creates: "/var/opt/gitlab/bootstrapped"
-  failed_when: false
 
 - name: Create GitLab SSL folder
   ansible.builtin.file:
@@ -59,6 +48,12 @@
     creates: "{{ hsegl_ssl_certificate }}"
   when: hsegl_create_self_signed_cert
 
+- name: Calculate the existing GitLab configuration checksum
+  ansible.builtin.stat:
+    path: "/etc/gitlab/gitlab.rb"
+    checksum_algorithm: sha256
+  register: __hsegl_config_file
+
 - name: Copy GitLab config file
   ansible.builtin.template:
     src: "{{ hsegl_config_template }}"
@@ -66,4 +61,50 @@
     owner: "root"
     group: "root"
     mode: "0600"
-  notify: H_hsegl_restart_gitlab
+
+- name: Apply pending GitLab configuration
+  when: not ansible_check_mode
+  vars:
+    __hsegl_applied_config_path: /etc/gitlab/.ansible-applied-gitlab-rb.sha256
+  block:
+    - name: Calculate the rendered GitLab configuration checksum
+      ansible.builtin.stat:
+        path: /etc/gitlab/gitlab.rb
+        checksum_algorithm: sha256
+      register: __hsegl_rendered
+
+    - name: Check for a previously applied GitLab configuration
+      ansible.builtin.stat:
+        path: "{{ __hsegl_applied_config_path }}"
+        get_checksum: false
+      register: __hsegl_applied_file
+
+    - name: Read the previously applied GitLab configuration checksum
+      ansible.builtin.slurp:
+        src: "{{ __hsegl_applied_config_path }}"
+      register: __hsegl_applied
+      when: __hsegl_applied_file.stat.exists
+
+    - name: Reconfigure GitLab when the rendered configuration is pending
+      when: >-
+        (__hsegl_config_file.stat.checksum | default(''))
+        != __hsegl_rendered.stat.checksum or
+        (__hsegl_applied.content | default('') | b64decode | trim)
+        != __hsegl_rendered.stat.checksum
+      block:
+        - name: Invalidate the previous applied checksum
+          ansible.builtin.file:
+            path: "{{ __hsegl_applied_config_path }}"
+            state: absent
+
+        - name: Reconfigure GitLab
+          ansible.builtin.command: gitlab-ctl reconfigure
+          changed_when: true
+
+        - name: Record the successfully applied GitLab configuration checksum
+          ansible.builtin.copy:
+            content: "{{ __hsegl_rendered.stat.checksum }}\n"
+            dest: "{{ __hsegl_applied_config_path }}"
+            owner: root
+            group: root
+            mode: '0600'
